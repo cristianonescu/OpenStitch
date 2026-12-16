@@ -129,6 +129,7 @@ pub const REGION_SEWS: [&str; 4] = ["auto", "fill", "satin", "none"];
 pub struct ImageWizard {
     pub open: bool,
     pub path: Option<PathBuf>,
+    pub image_error: Option<String>,
     pub method: Method,
     /// `None` fits the image into 80 % of the Design Page.
     pub width_mm: Option<f64>,
@@ -240,6 +241,7 @@ impl Default for ImageWizard {
         ImageWizard {
             open: false,
             path: None,
+            image_error: None,
             method: Method::AutoPunch,
             width_mm: None,
             colors: Method::AutoPunch.default_colors(),

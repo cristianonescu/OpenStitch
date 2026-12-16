@@ -12,10 +12,99 @@
 //! action runs once the file has arrived in memory (#693).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What to do with the file(s) a dialog gave.
 type Then = Box<dyn FnOnce(&mut crate::app::EditorApp, Vec<PathBuf>)>;
+
+/// Validates an image with the same bounded decoder and limits used by image conversion.
+/// Returns `None` when it can be opened, or the user-facing reason otherwise.
+pub fn validate_image(path: &Path) -> Option<String> {
+    match openstitch_app::platform::read_limited(
+        path,
+        openstitch_digitize::raster::MAX_FILE_BYTES as u64,
+    ) {
+        Ok(bytes) => openstitch_digitize::Raster::decode(&bytes).err().map(|error| error.to_string()),
+        Err(error) => Some(error),
+    }
+}
+
+/// Whether an image is oversized rather than corrupt or unsupported.
+pub fn image_needs_downsampling(path: &Path) -> bool {
+    validate_image(path)
+        .is_some_and(|error| error.starts_with("too large:"))
+}
+
+/// Writes a PNG beside `path`, capped at the application's 16 MP and 8192 px limits.
+/// Returns the bounded JPEG bytes for an oversized image, without writing to disk.
+pub fn downsample_image_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = openstitch_app::platform::read_limited(
+        path,
+        openstitch_digitize::raster::MAX_FILE_BYTES as u64,
+    )?;
+
+    use image::{ImageReader, Limits};
+    let mut reader = ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("cannot decode image: {error}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(openstitch_digitize::raster::MAX_SIDE);
+    limits.max_image_height = Some(openstitch_digitize::raster::MAX_SIDE);
+    limits.max_alloc = Some(256 << 20);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("cannot decode image: {error}"))?;
+
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return Err("cannot downsample: the image is empty".into());
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let scale = (openstitch_digitize::raster::MAX_PIXELS as f64 / pixels as f64)
+        .sqrt()
+        .min(openstitch_digitize::raster::MAX_SIDE as f64 / width.max(height) as f64)
+        .min(1.0);
+    let target_width = ((width as f64 * scale).floor() as u32).max(1);
+    let target_height = ((height as f64 * scale).floor() as u32).max(1);
+
+    let resized = if target_width == width && target_height == height {
+        decoded.to_rgba8()
+    } else {
+        decoded.resize_exact(
+            target_width,
+            target_height,
+            image::imageops::FilterType::Lanczos3,
+        ).to_rgba8()
+    };
+    let mut raster = openstitch_digitize::Raster::from_rgba(
+        resized.width(),
+        resized.height(),
+        resized.into_raw(),
+    )
+    .map_err(|error| error.to_string())?;
+
+    let jpeg = loop {
+        let bytes = raster.encode_as("jpg").map_err(|error| error.to_string())?;
+        if bytes.len() <= openstitch_digitize::raster::MAX_FILE_BYTES {
+            break bytes;
+        }
+        let next_side = ((raster.width().max(raster.height()) as f64) * 0.9).floor() as u32;
+        let next = raster.fit_mode(next_side.max(1));
+        if next.width() == raster.width() && next.height() == raster.height() {
+            return Err("cannot create a downsampled image under the 32 MB file limit".into());
+        }
+        raster = next;
+    };
+
+    Ok(jpeg)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownsampleTarget {
+    Background,
+    Wizard,
+}
 
 thread_local! {
     /// Chosen files whose action has not run yet.
@@ -238,5 +327,33 @@ mod web {
                 });
             Some(Path::new(SAVE_DIR).join(name))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_creates_a_raster_inside_the_decode_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstitch-downsample-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("creates test folder");
+        let source = dir.join("oversized.png");
+        let rgba = image::RgbaImage::from_pixel(5000, 4000, image::Rgba([80, 120, 160, 255]));
+        rgba.save(&source).expect("writes oversized test PNG");
+
+        let bytes = downsample_image_bytes(&source).expect("downsamples oversized PNG");
+        let raster = openstitch_digitize::Raster::decode(&bytes).expect("opens downsampled JPEG");
+
+        assert!(bytes.len() <= openstitch_digitize::raster::MAX_FILE_BYTES);
+        assert!(raster.width() as u64 * raster.height() as u64 <= openstitch_digitize::raster::MAX_PIXELS);
+        assert!(raster.width() <= openstitch_digitize::raster::MAX_SIDE);
+        assert!(raster.height() <= openstitch_digitize::raster::MAX_SIDE);
+
+        let _ = std::fs::remove_file(source);
+        let _ = std::fs::remove_dir(dir);
     }
 }

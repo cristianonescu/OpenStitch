@@ -11,7 +11,7 @@ use std::{io, path::Path};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
-    std::fs::read(path)
+    memfs::read(path).or_else(|_| std::fs::read(path))
 }
 
 /// Writes a whole file safely (#1093): the bytes go to a temporary file in the same folder,
@@ -112,7 +112,7 @@ fn held_open(e: &io::Error) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn len(path: &Path) -> io::Result<u64> {
-    std::fs::metadata(path).map(|m| m.len())
+    memfs::len(path).or_else(|_| std::fs::metadata(path).map(|m| m.len()))
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "formats"))]
