@@ -42,7 +42,15 @@ pub fn image_wizard_window(app: &mut EditorApp, ctx: &egui::Context) {
                         crate::files::FileDialog::new()
                             .add_filter("Images", &openstitch_digitize::raster::PICTURE_EXTENSIONS),
                         |app, p| {
+                            app.wizard.image_error = crate::files::validate_image(&p);
+                            if let Some(error) = &app.wizard.image_error {
+                                app.status = format!("Cannot open image: {error}");
+                            } else {
+                                app.status = "Image ready".into();
+                            }
                             app.wizard.path = Some(p);
+                            app.wizard.plan = None;
+                            app.wizard.overrides.clear();
                             // Strokes belong to the image they were drawn on.
                             app.wizard.marks.clear();
                         },
@@ -56,6 +64,24 @@ pub fn image_wizard_window(app: &mut EditorApp, ctx: &egui::Context) {
                         n.to_string_lossy().into_owned()
                     });
                 ui.label(name);
+                if let Some(error) = &w.image_error {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Cannot open image: {error}"));
+                    if w
+                        .path
+                        .as_deref()
+                        .is_some_and(crate::files::image_needs_downsampling)
+                    {
+                        if ui.button("Downsample to 16 MP and use").clicked()
+                            && let Some(path) = w.path.clone()
+                        {
+                            app.image_downsample = Some((
+                                path,
+                                error.clone(),
+                                crate::files::DownsampleTarget::Wizard,
+                            ));
+                        }
+                    }
+                }
             });
             ui.separator();
             for m in Method::ALL {
@@ -294,7 +320,7 @@ pub fn image_wizard_window(app: &mut EditorApp, ctx: &egui::Context) {
             ui.separator();
             ui.weak("Approximations of PE-DESIGN's wizards; results are editable and one Undo.");
             crate::fit::buttons(ui, |ui| {
-                ui.add_enabled_ui(w.path.is_some(), |ui| {
+                ui.add_enabled_ui(w.path.is_some() && w.image_error.is_none(), |ui| {
                     convert = ui.button(t("ui-convert")).clicked();
                 })
             });
@@ -813,6 +839,70 @@ fn combo(ui: &mut egui::Ui, id: &str, value: &mut &'static str, options: &[&'sta
                 ui.selectable_value(value, o, *o);
             }
         });
+}
+
+/// Offers to resize an oversized image and use the resized copy.
+pub fn downsample_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let mut open = app.image_downsample.is_some();
+    let mut close = false;
+    crate::fit::show(
+        egui::Window::new("Image is too large")
+            .id(egui::Id::unique("downsample-image"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false),
+        ctx,
+        |ui| {
+            let Some((path, error, target)) = app.image_downsample.clone() else {
+                return;
+            };
+            ui.colored_label(ui.visuals().error_fg_color, format!("Cannot open image: {error}"));
+            ui.label("Downsample the image to at most 16 MP (8192 pixels per side) and use the PNG copy?");
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                if ui.button("Downsample and use").clicked() {
+                    match crate::files::downsample_image_bytes(&path) {
+                        Ok(jpeg) => {
+                            let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("image");
+                            let output = std::path::PathBuf::from(format!("/openstitch-memory/{stem}-downsampled-16mp.jpg"));
+                            openstitch_engine::fsio::memfs::put(output.clone(), jpeg);
+                            match target {
+                                crate::files::DownsampleTarget::Background => {
+                                    if app.background_from(&output) {
+                                        app.status = "Image downsampled and opened from memory".into();
+                                        close = true;
+                                    }
+                                }
+                                crate::files::DownsampleTarget::Wizard => {
+                                    if crate::files::validate_image(&output).is_none() {
+                                        app.wizard.path = Some(output.clone());
+                                        app.wizard.image_error = None;
+                                        app.wizard.plan = None;
+                                        app.wizard.overrides.clear();
+                                        app.wizard.marks.clear();
+                                        app.wizard_preview = None;
+                                        app.wizard.open = true;
+                                        app.status = "Image downsampled and opened from memory".into();
+                                        close = true;
+                                    } else {
+                                        app.status = "The downsampled image could not be opened.".into();
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            app.status = format!("Cannot downsample image: {error}");
+                        }
+                    }
+                }
+            });
+        },
+    );
+    if close || !open {
+        app.image_downsample = None;
+    }
 }
 
 /// Runs the conversion, selects what it made and closes the dialog.

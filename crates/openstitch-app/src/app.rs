@@ -290,6 +290,8 @@ pub struct EditorApp {
     /// The Image to Embroidery dialog's marking preview: the image it shows, its size in
     /// pixels, its texture (#350).
     pub wizard_preview: Option<(std::path::PathBuf, (u32, u32), egui::TextureHandle)>,
+    /// An oversized image selected for Open Image or the Image to Embroidery wizard.
+    pub image_downsample: Option<(std::path::PathBuf, String, crate::files::DownsampleTarget)>,
     /// Lettering menu dialogs.
     pub lettering: crate::lettering_ui::LetteringState,
     /// Programmable Stitch Creator window.
@@ -450,6 +452,7 @@ impl EditorApp {
             edit: Default::default(),
             wizard: Default::default(),
             wizard_preview: None,
+            image_downsample: None,
             lettering: Default::default(),
             creator: Default::default(),
             sewing: Default::default(),
@@ -1665,12 +1668,27 @@ impl EditorApp {
     pub fn background_dialog(&mut self) {
         crate::files::pick_then(
             crate::files::FileDialog::new().add_filter("Images", &openstitch_digitize::raster::PICTURE_EXTENSIONS),
-            |app, p| app.background_from(&p),
+            |app, p| {
+                let _ = app.background_from(&p);
+            },
         );
     }
 
     /// Shows the image at `p` behind the design, fitted to the page.
-    pub fn background_from(&mut self, p: &Path) {
+    pub fn background_from(&mut self, p: &Path) -> bool {
+        if let Some(error) = crate::files::validate_image(p) {
+            if crate::files::image_needs_downsampling(p) {
+                self.image_downsample = Some((
+                    p.to_path_buf(),
+                    error,
+                    crate::files::DownsampleTarget::Background,
+                ));
+                self.status = "The image is too large to open. Downsampling is available.".into();
+            } else {
+                self.status = format!("Cannot open image: {error}");
+            }
+            return false;
+        }
         if self
                 .execute(&CommandRequest::new(
                     "background.set",
@@ -1678,7 +1696,12 @@ impl EditorApp {
                 ))
                 .is_some()
         {
+            self.background_texture = None;
+            self.refresh();
             self.status = openstitch_app::tf!("ui-status-background", path = p.display());
+            true
+        } else {
+            false
         }
     }
 
@@ -2681,6 +2704,7 @@ impl eframe::App for EditorApp {
         crate::settings_ui::windows(self, &ctx);
         crate::colour_match_ui::windows(self, &ctx);
         crate::wizard_ui::image_wizard_window(self, &ctx);
+        crate::wizard_ui::downsample_window(self, &ctx);
         crate::lettering_ui::windows(self, &ctx);
         crate::pattern_wizard_ui::windows(self, &ctx);
         crate::view_ui::windows(self, &ctx);
@@ -2909,6 +2933,25 @@ mod tests {
         let b = app.session.design().background.clone().expect("set");
         assert_eq!((b.pixel_width, b.pixel_height), (3, 2));
         assert!(pasted_images_dir().is_some());
+    }
+
+    #[test]
+    fn downsampled_image_opens_as_the_document_background() {
+        let dir = openstitch_testutil::TempDir::new("downsample-background");
+        let source = dir.join("oversized.png");
+        let rgba = image::RgbaImage::from_pixel(5000, 4000, image::Rgba([80, 120, 160, 255]));
+        rgba.save(&source).expect("writes oversized test PNG");
+
+        let jpeg = crate::files::downsample_image_bytes(&source).expect("downsamples image");
+        let output = std::path::PathBuf::from("/openstitch-memory/oversized-downsampled-16mp.jpg");
+        openstitch_engine::fsio::memfs::put(output.clone(), jpeg);
+        let mut app = EditorApp::new(Launch::default());
+        assert!(app.background_from(&output), "opens in-memory downsampled background");
+
+        let background = app.session.design().background.clone().expect("background set");
+        assert_eq!(background.path, output.display().to_string());
+        assert!(background.pixel_width as u64 * background.pixel_height as u64 <= openstitch_digitize::raster::MAX_PIXELS);
+        assert!(app.background_texture.is_none());
     }
 
     #[test]

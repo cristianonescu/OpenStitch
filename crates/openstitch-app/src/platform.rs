@@ -55,6 +55,12 @@ pub fn read_small(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
 /// browser reads the file the page's picker put in memory, as the engine does).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_limited(path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
+    if let Ok(len) = openstitch_engine::fsio::memfs::len(path) {
+        if len > max {
+            return Err("the file is too large".into());
+        }
+        return openstitch_engine::fsio::memfs::read(path).map_err(|e| e.to_string());
+    }
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if len > max {
         return Err("the file is too large".into());
